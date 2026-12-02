@@ -94,9 +94,10 @@ final class CameraStream: NSObject, ObservableObject {
         }
     }
 
-    /// The window's display layer. AVKit never touches it, so the window shows live video
-    /// as soon as it comes back from PiP.
-    let videoLayer: AVSampleBufferDisplayLayer
+    /// The window's display layer. AVKit never takes it into PiP, but after hours in a
+    /// window hidden behind PiP it has been seen staying black once the window came back,
+    /// so it is replaced when PiP ends too (see `renewVideoLayer`).
+    @Published private(set) var videoLayer: AVSampleBufferDisplayLayer
     /// The same frames again, for PiP: AVKit takes this layer into the PiP window. It sits
     /// under `videoLayer` in the window. Replaced each time PiP ends (see `renewPiPLayer`).
     @Published private(set) var pipLayer: AVSampleBufferDisplayLayer
@@ -136,7 +137,7 @@ final class CameraStream: NSObject, ObservableObject {
     private let ioQueue: DispatchQueue
     /// Where the I/O queue sends frames. Confined to the I/O queue.
     private final class DisplayTargets: @unchecked Sendable {
-        let video: AVSampleBufferVideoRenderer
+        var video: AVSampleBufferVideoRenderer
         var pip: AVSampleBufferVideoRenderer
         /// Whether frames also go to `previewLayer`.
         var previewEnabled = false
@@ -170,7 +171,7 @@ final class CameraStream: NSObject, ObservableObject {
         pipeline = MediaPipeline(queue: queue)
         let video = Self.makeDisplayLayer()
         let pipDisplay = Self.makeDisplayLayer()
-        videoLayer = video
+        _videoLayer = Published(initialValue: video)
         _pipLayer = Published(initialValue: pipDisplay)
         targets = DisplayTargets(video: video.sampleBufferRenderer, pip: pipDisplay.sampleBufferRenderer)
         super.init()
@@ -232,6 +233,37 @@ final class CameraStream: NSObject, ObservableObject {
         renderer.flush(removingDisplayedImage: true, completionHandler: nil)
         old.removeFromSuperlayer()
         if window != nil { setUpPiP() }
+    }
+
+    /// Replaces the window's display layer with a fresh one, fed from the next frame on.
+    private func renewVideoLayer() {
+        let old = videoLayer
+        logLayerState(old, "window layer before renewal")
+        let fresh = Self.makeDisplayLayer()
+        fresh.contentsScale = old.contentsScale
+        nonisolated(unsafe) let freshRenderer = fresh.sampleBufferRenderer
+        let targets = targets
+        ioQueue.async { targets.video = freshRenderer }
+        videoLayer = fresh
+        old.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+    }
+
+    /// For the log: what a black window's layer looked like.
+    private func logLayerState(_ layer: AVSampleBufferDisplayLayer, _ label: String) {
+        let renderer = layer.sampleBufferRenderer
+        let status: String
+        switch renderer.status {
+        case .rendering: status = "rendering"
+        case .failed: status = "failed (\(renderer.error?.localizedDescription ?? "?"))"
+        default: status = "unknown"
+        }
+        videoLog.notice("""
+            \(self.name, privacy: .public): \(label, privacy: .public): status \(status, privacy: .public), \
+            ready \(renderer.isReadyForMoreMediaData, privacy: .public), \
+            needs flush \(renderer.requiresFlushToResumeDecoding, privacy: .public), \
+            in view \(layer.superlayer != nil, privacy: .public), frame \(String(describing: layer.frame), privacy: .public), \
+            hidden \(layer.isHidden, privacy: .public), opacity \(layer.opacity, privacy: .public)
+            """)
     }
 
     /// A renderer that failed, or that needs a flush to resume (after a display or GPU
@@ -769,7 +801,11 @@ extension CameraStream: AVPictureInPictureControllerDelegate, AVPictureInPicture
         Task { @MainActor in
             self.pipActive = false
             self.stopObservingPiPResizes()
+            self.renewVideoLayer()
             self.renewPiPLayer()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                self.logLayerState(self.videoLayer, "window layer 2 s after PiP")
+            }
             if self.restoringFromPiP {
                 self.restoringFromPiP = false
             } else {
