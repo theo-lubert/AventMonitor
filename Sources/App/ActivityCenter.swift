@@ -45,8 +45,8 @@ final class ActivityCenter: ObservableObject {
     /// a window, PiP or the panel's live tiles. Only the menu bar icon shows it.
     @Published private(set) var streaming: Set<String> = []
 
-    /// Colour of the menu bar dot while any stream is open.
-    static let streamingColor = NSColor.systemPink
+    /// Colour of the camera lens on the menu bar icon while any stream is open.
+    static let streamingColor = NSColor(srgbRed: 1, green: 0x62 / 255, blue: 0xD7 / 255, alpha: 1)
 
     func setStreaming(_ isStreaming: Bool, camera: String) {
         guard streaming.contains(camera) != isStreaming else { return }
@@ -65,12 +65,8 @@ final class ActivityCenter: ObservableObject {
 
     var badgeColors: [NSColor] { Self.badgeColors(last: last, disconnected: disconnected) }
 
-    /// Dots for the menu bar icon: the badge dots, with a pink one after the red while a stream is open.
-    var menuBarColors: [NSColor] {
-        let lost = disconnected.isEmpty ? [] : [Self.disconnectedColor]
-        let open = streaming.isEmpty ? [] : [Self.streamingColor]
-        return lost + open + Self.kinds(in: last).map(\.color)
-    }
+    /// Colour of the menu bar icon's lens: pink while any stream is open.
+    var menuBarLensColor: NSColor? { streaming.isEmpty ? nil : Self.streamingColor }
     private var expiry: Timer?
 
     func report(_ kind: Kind, camera: String) {
@@ -132,21 +128,35 @@ enum ActivityBadge {
         }
     }
 
-    /// The menu bar icon, plus coloured dots for a lost stream, an open stream or a detection.
-    /// Coloured dots need a non-template image, so the icon itself is drawn in the menu bar's text colour.
-    static func menuBarImage(_ colors: [NSColor]) -> NSImage {
+    /// The lens of `menubar.svg`, as fractions of the icon: centre (128, 124) and radius 15
+    /// in a 96 × 232 view box whose origin is (80, 12), y pointing down.
+    private static func lensRect(in icon: NSRect) -> NSRect {
+        let cx = icon.minX + (128 - 80) / 96 * icon.width
+        let cy = icon.maxY - (124 - 12) / 232 * icon.height
+        let r = 15 / 96 * icon.width
+        return NSRect(x: cx - r, y: cy - r, width: 2 * r, height: 2 * r)
+    }
+
+    /// The menu bar icon, with its lens in `lensColor` if given, plus coloured dots for a lost
+    /// stream or a detection. Colours need a non-template image, so the icon itself is drawn
+    /// in the menu bar's text colour.
+    static func menuBarImage(_ colors: [NSColor], lensColor: NSColor? = nil) -> NSImage {
         guard let base = NSImage(named: "MenuBarIcon") else { return NSImage() }
-        guard !colors.isEmpty else { return base }
+        guard !colors.isEmpty || lensColor != nil else { return base }
         let dot: CGFloat = 6
         let gap = dot * 0.25
-        let extra = dot + 1.5
-        let stack = CGFloat(colors.count) * dot + CGFloat(colors.count - 1) * gap
+        let extra = colors.isEmpty ? 0 : dot + 1.5
+        let stack = CGFloat(colors.count) * dot + CGFloat(max(colors.count - 1, 0)) * gap
         let size = NSSize(width: base.size.width + extra, height: base.size.height)
         let image = NSImage(size: size, flipped: false) { rect in
             let iconRect = NSRect(origin: .zero, size: base.size)
             base.draw(in: iconRect)
             NSColor.labelColor.set()
             iconRect.fill(using: .sourceAtop)
+            if let lensColor {
+                lensColor.setFill()
+                NSBezierPath(ovalIn: lensRect(in: iconRect)).fill()
+            }
             // Centred vertically next to the icon.
             drawDots(colors, in: NSRect(x: base.size.width, y: (rect.height - stack) / 2, width: extra, height: stack),
                      diameter: dot, ring: nil)
