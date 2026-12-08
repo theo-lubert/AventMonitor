@@ -41,13 +41,13 @@ struct AventMonitorApp: App {
     }
 }
 
-/// The menu bar icon, with a red dot while a stream is lost and a coloured dot per kind
-/// of activity detected in the last minute.
+/// The menu bar icon, with a red dot while a stream is lost, a pink dot while any stream
+/// is open, and a coloured dot per kind of activity detected in the last minute.
 private struct MenuBarLabel: View {
     @ObservedObject var activity: ActivityCenter
 
     var body: some View {
-        let colors = activity.badgeColors
+        let colors = activity.menuBarColors
         if colors.isEmpty {
             Image("MenuBarIcon")
         } else {
