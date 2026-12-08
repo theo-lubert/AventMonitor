@@ -2,8 +2,8 @@ import AppKit
 import SwiftUI
 
 /// Sound and movement seen on each camera, kept for a minute after the last detection,
-/// and the cameras whose stream was lost. Feeds the badges on the video, the Dock icon
-/// and the menu bar icon.
+/// the cameras whose stream was lost and those with a stream open. Feeds the badges on
+/// the video, the Dock icon and the menu bar icon.
 @MainActor
 final class ActivityCenter: ObservableObject {
     enum Kind: CaseIterable {
@@ -41,6 +41,18 @@ final class ActivityCenter: ObservableObject {
     /// Colour of the badge dot for a lost stream, shown before the activity dots.
     static let disconnectedColor = NSColor.systemRed
 
+    /// Cameras with a stream open (connecting, live or reconnecting), whatever keeps it:
+    /// a window, PiP or the panel's live tiles. Only the menu bar icon shows it.
+    @Published private(set) var streaming: Set<String> = []
+
+    /// Colour of the menu bar dot while any stream is open.
+    static let streamingColor = NSColor.systemPink
+
+    func setStreaming(_ isStreaming: Bool, camera: String) {
+        guard streaming.contains(camera) != isStreaming else { return }
+        if isStreaming { streaming.insert(camera) } else { streaming.remove(camera) }
+    }
+
     func setDisconnected(_ isDisconnected: Bool, camera: String) {
         guard disconnected.contains(camera) != isDisconnected else { return }
         if isDisconnected { disconnected.insert(camera) } else { disconnected.remove(camera) }
@@ -52,6 +64,13 @@ final class ActivityCenter: ObservableObject {
     }
 
     var badgeColors: [NSColor] { Self.badgeColors(last: last, disconnected: disconnected) }
+
+    /// Dots for the menu bar icon: the badge dots, with a pink one after the red while a stream is open.
+    var menuBarColors: [NSColor] {
+        let lost = disconnected.isEmpty ? [] : [Self.disconnectedColor]
+        let open = streaming.isEmpty ? [] : [Self.streamingColor]
+        return lost + open + Self.kinds(in: last).map(\.color)
+    }
     private var expiry: Timer?
 
     func report(_ kind: Kind, camera: String) {
@@ -113,7 +132,7 @@ enum ActivityBadge {
         }
     }
 
-    /// The menu bar icon, plus coloured dots for a lost stream or a detection.
+    /// The menu bar icon, plus coloured dots for a lost stream, an open stream or a detection.
     /// Coloured dots need a non-template image, so the icon itself is drawn in the menu bar's text colour.
     static func menuBarImage(_ colors: [NSColor]) -> NSImage {
         guard let base = NSImage(named: "MenuBarIcon") else { return NSImage() }

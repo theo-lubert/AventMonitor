@@ -330,6 +330,7 @@ final class AppModel: ObservableObject {
                 if status == .live { wasLive = true }
                 if status == .idle { wasLive = false }
                 thumbnails.setLive(status == .live, for: cameraID)
+                activity.setStreaming(status != .idle, camera: cameraID)
                 activity.setDisconnected(wasLive && status != .live, camera: cameraID)
             }
         streams[cameraID] = s
@@ -437,6 +438,7 @@ final class AppModel: ObservableObject {
         liveObservers[cameraID] = nil
         thumbnails.setLive(false, for: cameraID)
         activity.setDisconnected(false, camera: cameraID)
+        activity.setStreaming(false, camera: cameraID)
     }
 
     private func closeWindow(_ cameraID: String) {
