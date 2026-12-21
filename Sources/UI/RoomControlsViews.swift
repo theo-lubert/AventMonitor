@@ -290,6 +290,8 @@ struct ErrorDetailIcon: View {
 /// so it shows without hovering.
 struct RoomStatusPills: View {
     @ObservedObject var room: RoomControls
+    /// Leaves out the lullaby's name.
+    var compact = false
 
     var body: some View {
         let state = room.state
@@ -301,7 +303,7 @@ struct RoomStatusPills: View {
             if state?.lullabyPlaying == true {
                 pill {
                     Image(systemName: "music.note").foregroundStyle(lightColor)
-                    if let track = state?.currentTrack { Text(track.name).lineLimit(1) }
+                    if !compact, let track = state?.currentTrack { Text(track.name).lineLimit(1) }
                 }
                 .help("Berceuse en cours")
             }
@@ -346,6 +348,8 @@ struct TalkOverlay: View {
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.65))
                 }
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
             case .failed(let message):
                 Image(systemName: "mic.slash.fill").foregroundStyle(.orange)
                 Text(message).lineLimit(2)

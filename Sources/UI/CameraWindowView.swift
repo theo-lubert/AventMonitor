@@ -16,13 +16,11 @@ private struct CameraPlayerView: View {
     @ObservedObject var room: RoomControls
     @State private var hovering = false
     @State private var window: NSWindow?
-    @State private var popover: Popover?
+    @State private var popover: ControlBar.Popover?
     @State private var ownerID = UUID()
     /// Nil until the view appears; false for a second window of a camera that already
     /// has one, which closes at once without touching the stream or its video layer.
     @State private var isOwner: Bool?
-
-    private enum Popover { case light, lullaby }
 
     /// The bar stays up while one of its popovers is open, or they would lose their anchor.
     private var showsControls: Bool { hovering || stream.status != .live || popover != nil }
@@ -45,11 +43,7 @@ private struct CameraPlayerView: View {
                 .padding(.vertical, 44) // clear of the activity pills and the controls
             }
             VStack {
-                HStack(alignment: .top) {
-                    ActivityPills(activity: model.activity, cameraID: stream.cameraID)
-                    Spacer()
-                    RoomStatusPills(room: room)
-                }
+                InfoRow(activity: model.activity, room: room, cameraID: stream.cameraID)
                 Spacer()
             }
             .padding(12)
@@ -60,7 +54,7 @@ private struct CameraPlayerView: View {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
                 if showsControls {
-                    controls
+                    ControlBar(stream: stream, room: room, popover: $popover)
                         .transition(.opacity)
                 }
             }
@@ -116,17 +110,63 @@ private struct CameraPlayerView: View {
         stream.stop()
         if let window { window.close() } else { dismissWindow(id: "camera", value: stream.cameraID) }
     }
+}
 
-    private var controls: some View {
-        HStack(spacing: 14) {
+/// What is going on in the room, along the top of the video. Drops the words that do not
+/// fit in a small window.
+private struct InfoRow: View {
+    let activity: ActivityCenter
+    let room: RoomControls
+    let cameraID: String
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            row(compact: false)
+            row(compact: true)
+        }
+    }
+
+    private func row(compact: Bool) -> some View {
+        HStack(alignment: .top) {
+            ActivityPills(activity: activity, cameraID: cameraID, compact: compact)
+            Spacer()
+            RoomStatusPills(room: room, compact: compact)
+        }
+    }
+}
+
+/// The controls along the bottom of the video. In a small window it drops the status text,
+/// then tightens up, so every button stays reachable down to the window's minimum width.
+private struct ControlBar: View {
+    enum Popover { case light, lullaby }
+    private enum Layout { case full, noStatus, tight }
+
+    @ObservedObject var stream: CameraStream
+    @ObservedObject var room: RoomControls
+    @Binding var popover: Popover?
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            bar(.full)
+            bar(.noStatus)
+            bar(.tight)
+        }
+        .frame(maxWidth: 560)
+    }
+
+    private func bar(_ layout: Layout) -> some View {
+        HStack(spacing: layout == .tight ? 4 : 14) {
             Circle()
                 .fill(stream.status == .live ? Color.green : Color.orange)
                 .frame(width: 8, height: 8)
-            Text(stream.status == .live ? "EN DIRECT" : stream.status.label)
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
-            if let detail = stream.status.detail {
-                ErrorDetailIcon(detail: detail).font(.caption)
+                .help(stream.status.label)
+            if layout == .full {
+                Text(stream.status == .live ? "EN DIRECT" : stream.status.label)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                if let detail = stream.status.detail {
+                    ErrorDetailIcon(detail: detail).font(.caption)
+                }
             }
             if stream.status == .live {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -139,7 +179,7 @@ private struct CameraPlayerView: View {
                     }
                 }
             }
-            Spacer(minLength: 8)
+            Spacer(minLength: layout == .tight ? 0 : 8)
             ControlButton(systemImage: room.state?.nightLight == true ? "lightbulb.fill" : "lightbulb",
                           help: "Veilleuse", active: room.state?.nightLight == true) { popover = .light }
                 .popover(isPresented: popoverBinding(.light), arrowEdge: .top) { NightLightControls(room: room) }
@@ -151,7 +191,9 @@ private struct CameraPlayerView: View {
                           active: stream.talk.isActive) {
                 stream.talk.isActive ? stream.endTalk() : stream.beginTalk()
             }
-            Divider().frame(height: 16).overlay(Color.white.opacity(0.25))
+            if layout != .tight {
+                Divider().frame(height: 16).overlay(Color.white.opacity(0.25))
+            }
             QualityToggle(stream: stream)
             ControlButton(systemImage: stream.muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
                           help: stream.muted ? "Activer le son" : "Couper le son") { stream.muted.toggle() }
@@ -163,11 +205,10 @@ private struct CameraPlayerView: View {
                 .disabled(stream.status != .live || !stream.pipPossible)
         }
         .foregroundStyle(.white)
-        .padding(.horizontal, 14)
+        .padding(.horizontal, layout == .tight ? 10 : 14)
         .padding(.vertical, 8)
         .background(.ultraThinMaterial.opacity(0.9), in: Capsule())
         .environment(\.colorScheme, .dark)
-        .frame(maxWidth: 560)
     }
 
     private func popoverBinding(_ which: Popover) -> Binding<Bool> {
@@ -209,6 +250,7 @@ private struct QualityToggle: View {
                 Text(stream.quality.label).font(.system(size: 11, weight: .bold))
             }
             .foregroundStyle(.white)
+            .fixedSize() // never squeezed to an empty box
             .padding(.horizontal, 5)
             .frame(height: 18)
             .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.7), lineWidth: 1.2))
@@ -240,10 +282,13 @@ private struct QualityToggle: View {
 private struct ActivityPills: View {
     @ObservedObject var activity: ActivityCenter
     let cameraID: String
+    /// An icon and the seconds alone, side by side to stay clear of the talk panel.
+    var compact = false
 
     var body: some View {
+        let layout = compact ? AnyLayout(HStackLayout(spacing: 6)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            VStack(alignment: .leading, spacing: 6) {
+            layout {
                 ForEach(ActivityCenter.Kind.allCases, id: \.self) { kind in
                     if let seen = activity.lastSeen(kind, camera: cameraID) {
                         pill(kind, ago: context.date.timeIntervalSince(seen))
@@ -259,11 +304,17 @@ private struct ActivityPills: View {
     private func pill(_ kind: ActivityCenter.Kind, ago: TimeInterval) -> some View {
         HStack(spacing: 6) {
             Circle().fill(Color(nsColor: kind.color)).frame(width: 8, height: 8)
-            Text(kind.label).font(.caption.weight(.semibold))
-            Text(ago < 2 ? "maintenant" : "il y a \(Int(ago)) s")
+            if compact {
+                Image(systemName: kind.systemImage).font(.caption.weight(.semibold))
+            } else {
+                Text(kind.label).font(.caption.weight(.semibold))
+            }
+            Text(compact ? "\(Int(max(ago, 0))) s" : ago < 2 ? "maintenant" : "il y a \(Int(ago)) s")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
         }
+        .lineLimit(1)
+        .help(kind.label)
         .foregroundStyle(.white)
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
