@@ -2,10 +2,10 @@ import AppKit
 import AVFoundation
 import SwiftUI
 
-/// Hosts the stream's display layers: the window's video on top, and under it the
+/// Hosts the stream's layers: the window's picture on top, and under it the display
 /// layer system PiP takes into its own window.
 struct VideoLayerView: NSViewRepresentable {
-    let videoLayer: AVSampleBufferDisplayLayer
+    let videoLayer: CALayer
     /// Nil for a plain video view, such as the menu's live tile.
     var pipLayer: AVSampleBufferDisplayLayer?
     /// While PiP runs, AVKit owns the PiP layer (it reparents it into the PiP window).

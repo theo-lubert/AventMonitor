@@ -73,7 +73,7 @@ final class CameraStream: NSObject, ObservableObject {
             let previewing = previewing
             let targets = targets
             ioQueue.async { targets.previewEnabled = previewing }
-            if !previewing { previewLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil) }
+            if !previewing { previewLayer.clear() }
         }
     }
 
@@ -86,6 +86,25 @@ final class CameraStream: NSObject, ObservableObject {
         var isActive: Bool { self == .preparing || self == .ready || self == .talking }
     }
 
+    /// The camera's two streams, served by the bridge at `<camera path>/hd` and `/sd`:
+    /// its highest and its lowest resolution.
+    enum Quality: String, CaseIterable {
+        case hd, sd
+
+        var label: String { self == .hd ? "HD" : "SD" }
+        var title: String { self == .hd ? "Haute définition" : "Basse définition (moins de données)" }
+    }
+
+    /// Changing it reconnects to the other stream; the last picture stays on screen meanwhile.
+    @Published var quality: Quality {
+        didSet {
+            guard quality != oldValue else { return }
+            UserDefaults.standard.set(quality.rawValue, forKey: DefaultsKey.quality(cameraID))
+            videoLog.notice("\(self.name, privacy: .public): quality \(self.quality.label, privacy: .public)")
+            restart()
+        }
+    }
+
     @Published private(set) var talk: TalkState = .off
     @Published var pinned = UserDefaults.standard.bool(forKey: DefaultsKey.pinned) {
         didSet {
@@ -94,15 +113,16 @@ final class CameraStream: NSObject, ObservableObject {
         }
     }
 
-    /// The window's display layer. AVKit never takes it into PiP, but after hours in a
-    /// window hidden behind PiP it has been seen staying black once the window came back,
-    /// so it is replaced when PiP ends too (see `renewVideoLayer`).
-    @Published private(set) var videoLayer: AVSampleBufferDisplayLayer
+    /// The window's picture. A plain layer, not a video renderer, so it never stays black
+    /// while frames arrive: not after PiP, a display change or hours hidden behind PiP.
+    /// Transparent where it has no picture, which lets `pipLayer` show through when
+    /// VideoToolbox cannot decode the stream and only compressed frames are left.
+    let videoLayer = PictureLayer(gravity: .resizeAspect)
     /// The same frames again, for PiP: AVKit takes this layer into the PiP window. It sits
     /// under `videoLayer` in the window. Replaced each time PiP ends (see `renewPiPLayer`).
     @Published private(set) var pipLayer: AVSampleBufferDisplayLayer
-    /// Second display of the same frames, for the menu's tile (a layer has a single parent).
-    let previewLayer = AVSampleBufferDisplayLayer()
+    /// Second display of the same pictures, for the menu's tile (a layer has a single parent).
+    let previewLayer = PictureLayer(gravity: .resizeAspectFill)
     var urlProvider: () -> URL? = { nil }
     /// Called when the user closes PiP without asking to restore the window.
     var onPiPDismissed: (() -> Void)?
@@ -124,6 +144,7 @@ final class CameraStream: NSObject, ObservableObject {
     private enum DefaultsKey {
         static let muted = "muted"
         static let pinned = "pinned"
+        static func quality(_ cameraID: String) -> String { "quality.\(cameraID)" }
     }
 
     private weak var window: NSWindow?
@@ -137,12 +158,10 @@ final class CameraStream: NSObject, ObservableObject {
     private let ioQueue: DispatchQueue
     /// Where the I/O queue sends frames. Confined to the I/O queue.
     private final class DisplayTargets: @unchecked Sendable {
-        var video: AVSampleBufferVideoRenderer
         var pip: AVSampleBufferVideoRenderer
         /// Whether frames also go to `previewLayer`.
         var previewEnabled = false
-        init(video: AVSampleBufferVideoRenderer, pip: AVSampleBufferVideoRenderer) {
-            self.video = video
+        init(pip: AVSampleBufferVideoRenderer) {
             self.pip = pip
         }
     }
@@ -166,28 +185,29 @@ final class CameraStream: NSObject, ObservableObject {
     init(cameraID: String, name: String) {
         self.cameraID = cameraID
         self.name = name
+        _quality = Published(initialValue: UserDefaults.standard.string(forKey: DefaultsKey.quality(cameraID))
+            .flatMap(Quality.init(rawValue:)) ?? .hd)
         let queue = DispatchQueue(label: "camera.stream.io", qos: .userInteractive)
         ioQueue = queue
         pipeline = MediaPipeline(queue: queue)
-        let video = Self.makeDisplayLayer()
         let pipDisplay = Self.makeDisplayLayer()
-        _videoLayer = Published(initialValue: video)
         _pipLayer = Published(initialValue: pipDisplay)
-        targets = DisplayTargets(video: video.sampleBufferRenderer, pip: pipDisplay.sampleBufferRenderer)
+        targets = DisplayTargets(pip: pipDisplay.sampleBufferRenderer)
         super.init()
-        previewLayer.videoGravity = .resizeAspectFill
         previewLayer.backgroundColor = NSColor.black.cgColor
 
-        // The renderer is documented to accept samples from any queue.
-        nonisolated(unsafe) let previewRenderer = previewLayer.sampleBufferRenderer
+        let video = videoLayer
+        let preview = previewLayer
         let targets = targets
         let muted = muted
         onPipeline { [weak self] pipeline in
             pipeline.muted = muted
             pipeline.onDisplay = { sample in
-                Self.show(sample, on: targets.video)
+                if let picture = CMSampleBufferGetImageBuffer(sample) {
+                    video.show(picture)
+                    if targets.previewEnabled { preview.show(picture) }
+                }
                 Self.show(sample, on: targets.pip)
-                if targets.previewEnabled { Self.show(sample, on: previewRenderer) }
             }
             pipeline.onFirstFrame = { self?.onMain { $0.didReceiveFirstFrame() } }
             pipeline.onDimensions = { dims in
@@ -199,7 +219,7 @@ final class CameraStream: NSObject, ObservableObject {
         }
     }
 
-    /// Off screen (window hidden behind PiP, PiP layer under the window's, panel closed) a
+    /// Off screen (under the window's picture, or with the window hidden) the PiP layer's
     /// renderer may stop draining: drop the backlog so it resumes on a live frame.
     private nonisolated static func show(_ sample: CMSampleBuffer, on renderer: AVSampleBufferVideoRenderer) {
         recoverIfStalled(renderer)
@@ -233,37 +253,6 @@ final class CameraStream: NSObject, ObservableObject {
         renderer.flush(removingDisplayedImage: true, completionHandler: nil)
         old.removeFromSuperlayer()
         if window != nil { setUpPiP() }
-    }
-
-    /// Replaces the window's display layer with a fresh one, fed from the next frame on.
-    private func renewVideoLayer() {
-        let old = videoLayer
-        logLayerState(old, "window layer before renewal")
-        let fresh = Self.makeDisplayLayer()
-        fresh.contentsScale = old.contentsScale
-        nonisolated(unsafe) let freshRenderer = fresh.sampleBufferRenderer
-        let targets = targets
-        ioQueue.async { targets.video = freshRenderer }
-        videoLayer = fresh
-        old.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
-    }
-
-    /// For the log: what a black window's layer looked like.
-    private func logLayerState(_ layer: AVSampleBufferDisplayLayer, _ label: String) {
-        let renderer = layer.sampleBufferRenderer
-        let status: String
-        switch renderer.status {
-        case .rendering: status = "rendering"
-        case .failed: status = "failed (\(renderer.error?.localizedDescription ?? "?"))"
-        default: status = "unknown"
-        }
-        videoLog.notice("""
-            \(self.name, privacy: .public): \(label, privacy: .public): status \(status, privacy: .public), \
-            ready \(renderer.isReadyForMoreMediaData, privacy: .public), \
-            needs flush \(renderer.requiresFlushToResumeDecoding, privacy: .public), \
-            in view \(layer.superlayer != nil, privacy: .public), frame \(String(describing: layer.frame), privacy: .public), \
-            hidden \(layer.isHidden, privacy: .public), opacity \(layer.opacity, privacy: .public)
-            """)
     }
 
     /// A renderer that failed, or that needs a flush to resume (after a display or GPU
@@ -326,9 +315,9 @@ final class CameraStream: NSObject, ObservableObject {
         onPipeline { $0.stop() }
         soundLevel = nil
         if pip?.isPictureInPictureActive == true { pip?.stopPictureInPicture() }
-        videoLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+        videoLayer.clear()
         pipLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
-        previewLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+        previewLayer.clear()
         status = .idle
     }
 
@@ -344,7 +333,7 @@ final class CameraStream: NSObject, ObservableObject {
         retryWork?.cancel()
         client?.stop()
         client = nil
-        guard let url = urlProvider() else {
+        guard let url = urlProvider()?.appendingPathComponent(quality.rawValue) else {
             status = .waitingForBridge
             scheduleRetry()
             return
@@ -801,11 +790,7 @@ extension CameraStream: AVPictureInPictureControllerDelegate, AVPictureInPicture
         Task { @MainActor in
             self.pipActive = false
             self.stopObservingPiPResizes()
-            self.renewVideoLayer()
             self.renewPiPLayer()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                self.logLayerState(self.videoLayer, "window layer 2 s after PiP")
-            }
             if self.restoringFromPiP {
                 self.restoringFromPiP = false
             } else {
