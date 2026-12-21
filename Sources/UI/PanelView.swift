@@ -240,7 +240,7 @@ private struct CameraTile: View {
 
     private var thumbnail: ThumbnailStore.Thumbnail? { thumbnails.thumbnails[camera.id] }
     /// Frames of the live preview, once the stream shows video.
-    private var liveLayer: AVSampleBufferDisplayLayer? {
+    private var liveLayer: PictureLayer? {
         guard showsLive, thumbnails.live.contains(camera.id),
               let s = model.streamIfOpen(camera.id), s.previewing
         else { return nil }
