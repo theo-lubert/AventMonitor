@@ -196,23 +196,43 @@ private struct ControlButton: View {
     }
 }
 
-/// Switches the camera between its HD and SD stream.
+/// Cycles the camera's quality: automatic, then HD, then SD.
 private struct QualityToggle: View {
     @ObservedObject var stream: CameraStream
 
     var body: some View {
-        Button { stream.quality = stream.quality == .hd ? .sd : .hd } label: {
-            Text(stream.quality.label)
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 5)
-                .frame(height: 18)
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.7), lineWidth: 1.2))
-                .frame(height: 22)
-                .contentShape(Rectangle())
+        Button(action: next) {
+            HStack(spacing: 4) {
+                if stream.qualityMode == .auto {
+                    Text("AUTO").font(.system(size: 9, weight: .bold)).foregroundStyle(.white.opacity(0.7))
+                }
+                Text(stream.quality.label).font(.system(size: 11, weight: .bold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 5)
+            .frame(height: 18)
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.7), lineWidth: 1.2))
+            .frame(height: 22)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(stream.quality == .hd ? "Haute définition : passer en basse définition" : "Basse définition : passer en haute définition")
+        .help(help)
+    }
+
+    private func next() {
+        switch stream.qualityMode {
+        case .auto: stream.qualityMode = .hd
+        case .hd: stream.qualityMode = .sd
+        case .sd: stream.qualityMode = .auto
+        }
+    }
+
+    private var help: String {
+        switch stream.qualityMode {
+        case .auto: "Qualité automatique (\(stream.quality.label)) : SD en Picture in Picture ou en petite fenêtre. Cliquer pour forcer la HD"
+        case .hd: "Haute définition forcée. Cliquer pour forcer la basse définition"
+        case .sd: "Basse définition forcée. Cliquer pour revenir en qualité automatique"
+        }
     }
 }
 

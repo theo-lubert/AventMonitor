@@ -43,13 +43,21 @@ final class CameraStream: NSObject, ObservableObject {
         }
     }
     @Published private(set) var videoSize = CGSize(width: 16, height: 9) {
-        didSet { if videoSize != oldValue { applyAspectRatio() } }
+        didSet {
+            guard videoSize != oldValue else { return }
+            applyAspectRatio()
+            rememberHeight(videoSize.height, of: quality)
+        }
     }
     @Published private(set) var pipActive = false {
         didSet {
             // PiP shows only the video layer, so the sound bars go into the picture itself.
             let active = pipActive
             onPipeline { $0.drawsOverlays = active }
+            guard pipActive != oldValue else { return }
+            updateQuality()
+            // Leaving PiP, the window comes back a moment later: judge its size then.
+            if !pipActive { scheduleQualityCheck(after: 0.5) }
         }
     }
     @Published private(set) var pipPossible = false
@@ -94,15 +102,28 @@ final class CameraStream: NSObject, ObservableObject {
         var label: String { self == .hd ? "HD" : "SD" }
     }
 
-    /// Changing it reconnects to the other stream; the last picture stays on screen meanwhile.
-    @Published var quality: Quality {
+    /// How `quality` is chosen: by the app, or forced by the user. Kept per camera.
+    enum QualityMode: String, CaseIterable {
+        /// SD while in PiP, or while the window is too small on screen to show more than
+        /// SD's pixels; HD otherwise.
+        case auto, hd, sd
+    }
+
+    @Published var qualityMode: QualityMode {
         didSet {
-            guard quality != oldValue else { return }
-            UserDefaults.standard.set(quality.rawValue, forKey: DefaultsKey.quality(cameraID))
-            videoLog.notice("\(self.name, privacy: .public): quality \(self.quality.label, privacy: .public)")
-            restart()
+            guard qualityMode != oldValue else { return }
+            UserDefaults.standard.set(qualityMode.rawValue, forKey: DefaultsKey.qualityMode(cameraID))
+            updateQuality()
         }
     }
+
+    /// The stream being shown. Changing it reconnects to the other stream, with the last
+    /// picture on screen meanwhile (and PiP kept alive on it).
+    @Published private(set) var quality: Quality
+
+    /// Picture height of each stream, as last seen from this camera. Until SD has been
+    /// seen, it is assumed to be 360 lines.
+    private var knownHeights: [Quality: CGFloat]
 
     @Published private(set) var talk: TalkState = .off
     @Published var pinned = UserDefaults.standard.bool(forKey: DefaultsKey.pinned) {
@@ -143,7 +164,8 @@ final class CameraStream: NSObject, ObservableObject {
     private enum DefaultsKey {
         static let muted = "muted"
         static let pinned = "pinned"
-        static func quality(_ cameraID: String) -> String { "quality.\(cameraID)" }
+        static func qualityMode(_ cameraID: String) -> String { "qualityMode.\(cameraID)" }
+        static func streamHeights(_ cameraID: String) -> String { "streamHeights.\(cameraID)" }
     }
 
     private weak var window: NSWindow?
@@ -184,8 +206,14 @@ final class CameraStream: NSObject, ObservableObject {
     init(cameraID: String, name: String) {
         self.cameraID = cameraID
         self.name = name
-        _quality = Published(initialValue: UserDefaults.standard.string(forKey: DefaultsKey.quality(cameraID))
-            .flatMap(Quality.init(rawValue:)) ?? .hd)
+        let mode = UserDefaults.standard.string(forKey: DefaultsKey.qualityMode(cameraID))
+            .flatMap(QualityMode.init(rawValue:)) ?? .auto
+        _qualityMode = Published(initialValue: mode)
+        _quality = Published(initialValue: mode == .sd ? .sd : .hd)
+        let heights = UserDefaults.standard.dictionary(forKey: DefaultsKey.streamHeights(cameraID)) as? [String: Double] ?? [:]
+        knownHeights = Dictionary(uniqueKeysWithValues: heights.compactMap { key, value in
+            Quality(rawValue: key).map { ($0, CGFloat(value)) }
+        })
         let queue = DispatchQueue(label: "camera.stream.io", qos: .userInteractive)
         ioQueue = queue
         pipeline = MediaPipeline(queue: queue)
@@ -332,6 +360,7 @@ final class CameraStream: NSObject, ObservableObject {
         retryWork?.cancel()
         client?.stop()
         client = nil
+        quality = wantedQuality()
         guard let url = urlProvider()?.appendingPathComponent(quality.rawValue) else {
             status = .waitingForBridge
             scheduleRetry()
@@ -549,6 +578,7 @@ final class CameraStream: NSObject, ObservableObject {
     }
 
     private var windowCloseObserver: NSObjectProtocol?
+    private var windowSizeObservers: [NSObjectProtocol] = []
 
     func attach(window: NSWindow) {
         guard self.window !== window else { return }
@@ -560,13 +590,77 @@ final class CameraStream: NSObject, ObservableObject {
             MainActor.assumeIsolated {
                 guard let self, self.window === window else { return }
                 self.window = nil
+                self.windowSizeObservers.forEach(NotificationCenter.default.removeObserver)
+                self.windowSizeObservers.removeAll()
             }
         }
+        observeSize(of: window)
         window.title = name
         window.isMovableByWindowBackground = true
         applyAspectRatio()
         applyPin()
         setUpPiP()
+        updateQuality()
+    }
+
+    // MARK: Quality
+
+    /// The stream `qualityMode` asks for now.
+    private func wantedQuality() -> Quality {
+        switch qualityMode {
+        case .hd: return .hd
+        case .sd: return .sd
+        case .auto: break
+        }
+        if pipActive { return .sd }
+        guard let window, window.isVisible, let content = window.contentView else { return quality }
+        let shown = content.bounds.height * window.backingScaleFactor
+        let sd = knownHeights[.sd] ?? 360
+        // A margin either way, so a window resized around the limit does not flip back and forth.
+        if shown <= sd * 1.25 { return .sd }
+        if shown >= sd * 1.5 { return .hd }
+        return quality
+    }
+
+    /// Reconnects to the other stream if `qualityMode` asks for it.
+    private func updateQuality() {
+        let wanted = wantedQuality()
+        guard wanted != quality else { return }
+        videoLog.notice("\(self.name, privacy: .public): quality \(wanted.label, privacy: .public) (\(self.qualityMode.rawValue, privacy: .public))")
+        quality = wanted
+        restart()
+    }
+
+    private var qualityCheck: DispatchWorkItem?
+
+    /// Judges the window's size once it has settled, rather than on every step of a resize.
+    private func scheduleQualityCheck(after delay: TimeInterval) {
+        qualityCheck?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.updateQuality() }
+        qualityCheck = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func observeSize(of window: NSWindow) {
+        windowSizeObservers.forEach(NotificationCenter.default.removeObserver)
+        let center = NotificationCenter.default
+        windowSizeObservers = [NSWindow.didResizeNotification, NSWindow.didEndLiveResizeNotification,
+                               NSWindow.didChangeBackingPropertiesNotification].map { name in
+            center.addObserver(forName: name, object: window, queue: .main) { [weak self, weak window] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.window === window else { return }
+                    self.scheduleQualityCheck(after: window?.inLiveResize == true ? 1 : 0.3)
+                }
+            }
+        }
+    }
+
+    private func rememberHeight(_ height: CGFloat, of quality: Quality) {
+        guard height > 0, knownHeights[quality] != height else { return }
+        knownHeights[quality] = height
+        let stored = Dictionary(uniqueKeysWithValues: knownHeights.map { ($0.key.rawValue, Double($0.value)) })
+        UserDefaults.standard.set(stored, forKey: DefaultsKey.streamHeights(cameraID))
+        if quality == .sd { scheduleQualityCheck(after: 0.3) }
     }
 
     /// Locks live resizing to the video's proportions and snaps the current frame to them,
