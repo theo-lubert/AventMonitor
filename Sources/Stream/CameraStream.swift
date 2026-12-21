@@ -86,6 +86,25 @@ final class CameraStream: NSObject, ObservableObject {
         var isActive: Bool { self == .preparing || self == .ready || self == .talking }
     }
 
+    /// The camera's two streams, served by the bridge at `<camera path>/hd` and `/sd`:
+    /// its highest and its lowest resolution.
+    enum Quality: String, CaseIterable {
+        case hd, sd
+
+        var label: String { self == .hd ? "HD" : "SD" }
+        var title: String { self == .hd ? "Haute définition" : "Basse définition (moins de données)" }
+    }
+
+    /// Changing it reconnects to the other stream; the last picture stays on screen meanwhile.
+    @Published var quality: Quality {
+        didSet {
+            guard quality != oldValue else { return }
+            UserDefaults.standard.set(quality.rawValue, forKey: DefaultsKey.quality(cameraID))
+            videoLog.notice("\(self.name, privacy: .public): quality \(self.quality.label, privacy: .public)")
+            restart()
+        }
+    }
+
     @Published private(set) var talk: TalkState = .off
     @Published var pinned = UserDefaults.standard.bool(forKey: DefaultsKey.pinned) {
         didSet {
@@ -125,6 +144,7 @@ final class CameraStream: NSObject, ObservableObject {
     private enum DefaultsKey {
         static let muted = "muted"
         static let pinned = "pinned"
+        static func quality(_ cameraID: String) -> String { "quality.\(cameraID)" }
     }
 
     private weak var window: NSWindow?
@@ -165,6 +185,8 @@ final class CameraStream: NSObject, ObservableObject {
     init(cameraID: String, name: String) {
         self.cameraID = cameraID
         self.name = name
+        _quality = Published(initialValue: UserDefaults.standard.string(forKey: DefaultsKey.quality(cameraID))
+            .flatMap(Quality.init(rawValue:)) ?? .hd)
         let queue = DispatchQueue(label: "camera.stream.io", qos: .userInteractive)
         ioQueue = queue
         pipeline = MediaPipeline(queue: queue)
@@ -311,7 +333,7 @@ final class CameraStream: NSObject, ObservableObject {
         retryWork?.cancel()
         client?.stop()
         client = nil
-        guard let url = urlProvider() else {
+        guard let url = urlProvider()?.appendingPathComponent(quality.rawValue) else {
             status = .waitingForBridge
             scheduleRetry()
             return

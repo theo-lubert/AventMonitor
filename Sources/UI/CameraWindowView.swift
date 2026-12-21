@@ -152,6 +152,7 @@ private struct CameraPlayerView: View {
                 stream.talk.isActive ? stream.endTalk() : stream.beginTalk()
             }
             Divider().frame(height: 16).overlay(Color.white.opacity(0.25))
+            QualityMenu(stream: stream)
             ControlButton(systemImage: stream.muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
                           help: stream.muted ? "Activer le son" : "Couper le son") { stream.muted.toggle() }
             ControlButton(systemImage: stream.pinned ? "pin.fill" : "pin",
@@ -192,6 +193,35 @@ private struct ControlButton: View {
         }
         .buttonStyle(.plain)
         .help(help)
+    }
+}
+
+/// Picks the camera's HD or SD stream.
+private struct QualityMenu: View {
+    @ObservedObject var stream: CameraStream
+
+    var body: some View {
+        Menu {
+            Picker("Qualité", selection: $stream.quality) {
+                ForEach(CameraStream.Quality.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: {
+            Text(stream.quality.label)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 5)
+                .frame(height: 18)
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.7), lineWidth: 1.2))
+                .frame(height: 22)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Qualité de l'image")
     }
 }
 
