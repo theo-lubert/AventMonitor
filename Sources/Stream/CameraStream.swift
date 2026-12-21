@@ -92,7 +92,6 @@ final class CameraStream: NSObject, ObservableObject {
         case hd, sd
 
         var label: String { self == .hd ? "HD" : "SD" }
-        var title: String { self == .hd ? "Haute définition" : "Basse définition (moins de données)" }
     }
 
     /// Changing it reconnects to the other stream; the last picture stays on screen meanwhile.
